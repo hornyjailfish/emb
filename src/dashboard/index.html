@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>VPR test console</title>
+        <link rel="stylesheet" href="/dashboard/style.css" />
+        <script src="/dashboard/app.js" defer></script>
+    </head>
+    <body>
+        <h1>VPR test console</h1>
+        <p>
+            Tasks: <span id="stream-status">connecting</span><br />
+            <span id="service-status" class="muted">waiting for service snapshot</span>
+        </p>
+
+        <section>
+            <h2>Search by image</h2>
+            <form id="search-form">
+                <label>
+                    Image
+                    <input id="image" type="file" accept="image/*" required />
+                </label>
+                <label>
+                    Target
+                    <input id="target" value="markers" required />
+                </label>
+                <label>
+                    Top K views
+                    <input id="top-k" type="number" value="25" min="1" max="100" required />
+                </label>
+                <label>
+                    <input id="rerank" type="checkbox" />
+                    XFeat rerank
+                </label>
+                <label>
+                    XFeat candidate K
+                    <input
+                        id="rerank-candidate-k"
+                        type="number"
+                        value="40"
+                        min="1"
+                        max="100"
+                        disabled
+                    />
+                </label>
+                <button id="search-button" type="submit">Search</button>
+            </form>
+            <img id="preview" alt="Selected query image" hidden />
+            <p id="search-status"></p>
+            <p id="warnings" class="error"></p>
+            <label>
+                Minimum view score (browser only)
+                <input
+                    id="min-score"
+                    type="range"
+                    min="-1"
+                    max="1"
+                    step="0.01"
+                    value="0"
+                />
+                <output id="min-score-value">0.00</output>
+            </label>
+            <p id="result-summary" class="muted"></p>
+            <div id="analytics" hidden>
+                <h3>Search analytics</h3>
+                <p id="search-metrics"></p>
+                <p id="score-metrics" class="muted"></p>
+                <h3>XFeat</h3>
+                <pre id="xfeat-summary"></pre>
+                <h3>Visible score distribution</h3>
+                <table id="score-distribution">
+                    <thead>
+                        <tr><th>Score band</th><th>Views</th><th></th></tr>
+                    </thead>
+                    <tbody id="score-bands"></tbody>
+                </table>
+                <details>
+                    <summary>Raw search response</summary>
+                    <pre id="raw-response"></pre>
+                </details>
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Marker</th>
+                        <th>Parent score</th>
+                        <th>Matching views</th>
+                    </tr>
+                </thead>
+                <tbody id="results">
+                    <tr>
+                        <td colspan="3">Upload an image to search.</td>
+                    </tr>
+                </tbody>
+            </table>
+        </section>
+
+        <section>
+            <h2>Task statuses</h2>
+            <p id="task-summary" class="muted"></p>
+            <button id="refresh-tasks" type="button">Refresh tasks</button>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Record</th>
+                        <th>Status</th>
+                        <th>Kind</th>
+                        <th>Details</th>
+                    </tr>
+                </thead>
+                <tbody id="tasks">
+                    <tr>
+                        <td colspan="4">Loading tasks…</td>
+                    </tr>
+                </tbody>
+            </table>
+        </section>
+    </body>
+</html>

@@ -14,6 +14,8 @@ class ServiceState:
         self.started_at = time.time()
         self.model_state = "loading"  # loading | ready | error
         self.model_error: str | None = None
+        self.xfeat_state = "disabled"  # disabled | loading | ready | error
+        self.xfeat_error: str | None = None
         self.db_connected = False
         self.db_error: str | None = None
         self.processed = 0
@@ -29,6 +31,15 @@ class ServiceState:
     def model_ready(self) -> bool:
         with self._lock:
             return self.model_state == "ready"
+
+    def set_xfeat_state(self, state: str, error: str | None = None) -> None:
+        with self._lock:
+            self.xfeat_state = state
+            self.xfeat_error = error
+
+    def xfeat_ready(self) -> bool:
+        with self._lock:
+            return self.xfeat_state == "ready"
 
     def set_db_status(self, connected: bool, error: str | None = None) -> None:
         with self._lock:
@@ -76,7 +87,9 @@ class ServiceState:
                 row = {k: v for k, v in t.items() if k != "embedding"}
                 if "embedding" in t:
                     row["has_embedding"] = True
-                    row["dim"] = len(t["embedding"]) if t["embedding"] is not None else 0
+                    row["dim"] = (
+                        len(t["embedding"]) if t["embedding"] is not None else 0
+                    )
                 out[rid] = row
             return out
 
@@ -90,11 +103,15 @@ class ServiceState:
     def snapshot(self) -> dict:
         with self._lock:
             pending = sum(
-                1 for t in self._tasks.values() if t["status"] in ("queued", "processing")
+                1
+                for t in self._tasks.values()
+                if t["status"] in ("queued", "processing")
             )
             return {
                 "model": self.model_state,
                 "model_error": self.model_error,
+                "xfeat": self.xfeat_state,
+                "xfeat_error": self.xfeat_error,
                 "db_connected": self.db_connected,
                 "db_error": self.db_error,
                 "uptime_seconds": int(time.time() - self.started_at),

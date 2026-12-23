@@ -28,7 +28,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from surrealdb import RecordID
+from surrealdb import File, RecordID
 from surrealdb.errors import InvalidRecordIdError
 
 from src.ids import parse_record_id, record_key
@@ -74,6 +74,8 @@ class SearchTarget:
     # Extra headroom when fetching views (usually 1 — top_k is view-level).
     candidate_multiplier: int = 1
     min_candidate_limit: int = 1
+    # Optional candidate image projection for reranking or opt-in result previews.
+    image_expr: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -83,20 +85,21 @@ class SearchTarget:
 # Vectors live on ``embeddings`` (not marker_views). Each row links back via
 # ``data → marker_views``; parent marker is ``data.marker``. View ids in the
 # response are the marker_views records (``data AS id``).
-_MARKERS_COMMON = dict(
-    source_table="embeddings",
-    embedding_field="embedding",
-    id_expr="data",
-    parent_field="marker",
-    parent_expr="data.marker",
-    parent_table="markers",
-    parent_fields=("level", "zone", "geometry", "label"),
-    filters=(
+_MARKERS_COMMON: dict[str, Any] = {
+    "source_table": "embeddings",
+    "embedding_field": "embedding",
+    "id_expr": "data",
+    "image_expr": "data.image_url",
+    "parent_field": "marker",
+    "parent_expr": "data.marker",
+    "parent_table": "markers",
+    "parent_fields": ("level", "zone", "geometry", "label"),
+    "filters": (
         FilterDef(key="level", expr="data.marker.level", kind="record"),
         # zone reserved for later — enable when the app needs it:
         # FilterDef(key="zone", expr="data.marker.zone", kind="record"),
     ),
-)
+}
 
 TARGETS: dict[str, SearchTarget] = {
     "markers": SearchTarget(
@@ -168,6 +171,15 @@ def _as_id_str(value: Any) -> str:
     return s
 
 
+def _as_image_url(value: Any) -> str | None:
+    """Serialize a native/string image reference without normalizing its key."""
+    if isinstance(value, File):
+        return f"{value.bucket}:{value.key}"
+    if isinstance(value, str):
+        return value
+    return None
+
+
 def filter_top_views(
     rows: list[dict[str, Any]],
     *,
@@ -201,10 +213,105 @@ def filter_top_views(
     return out
 
 
-def parent_score(peak: float, n_views: int, *, alpha: float = VIEW_COUNT_ALPHA) -> float:
+def parent_score(
+    peak: float, n_views: int, *, alpha: float = VIEW_COUNT_ALPHA
+) -> float:
     """Combine peak view cosine with a diminishing multi-hit boost."""
     n = max(0, int(n_views))
     return float(peak) + float(alpha) * math.log(1 + n)
+
+
+def _match_counts(matches: Any, inliers: Any) -> tuple[int, int]:
+    """Return safe integer match counts; invalid inliers provide no evidence."""
+    try:
+        m = int(matches)
+        i = int(inliers)
+    except (TypeError, ValueError, OverflowError):
+        return 0, 0
+    if m < 0:
+        return 0, 0
+    if i < 0 or i > m:
+        i = 0
+    return m, i
+
+
+def xfeat_local_score(
+    status: str,
+    matches: Any,
+    inliers: Any,
+    *,
+    min_inliers: int,
+    inlier_scale: float,
+) -> float:
+    """Compute bounded local evidence for one geometrically verified view."""
+    m, i = _match_counts(matches, inliers)
+    try:
+        threshold = int(min_inliers)
+        scale = float(inlier_scale)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if status != "verified" or m <= 0 or i < threshold or scale <= 0:
+        return 0.0
+    return min(1.0, i / scale) * (i / m)
+
+
+def rank_fused_views(
+    rows: list[dict[str, Any]],
+    results: list[Any],
+    *,
+    min_inliers: int,
+    inlier_scale: float,
+    fusion_weight: float,
+) -> list[dict[str, Any]]:
+    """Fuse ordered XFeat results with MegaLoc rows and deterministically rank.
+
+    The returned rows are copies. ``score`` is fused, while ``megaloc_score``
+    and scalar-only ``xfeat`` diagnostics retain the two stages' details.
+    """
+    if len(rows) != len(results):
+        raise ValueError(
+            f"xfeat returned {len(results)} results for {len(rows)} candidates"
+        )
+
+    ranked: list[tuple[int, float, dict[str, Any]]] = []
+    for index, (row, result) in enumerate(zip(rows, results)):
+        if not isinstance(row, dict):
+            continue
+        try:
+            megaloc = float(row["score"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        status = str(getattr(result, "status", ""))
+        matches, inliers = _match_counts(
+            getattr(result, "matches", 0), getattr(result, "inliers", 0)
+        )
+        local = xfeat_local_score(
+            status,
+            matches,
+            inliers,
+            min_inliers=min_inliers,
+            inlier_scale=inlier_scale,
+        )
+        fused = megaloc + float(fusion_weight) * local
+        fused_row = dict(row)
+        fused_row.update(
+            {
+                "score": fused,
+                "megaloc_score": megaloc,
+                "xfeat": {
+                    "status": status,
+                    "matches": matches,
+                    "inliers": inliers,
+                    "inlier_ratio": inliers / matches if matches > 0 else 0.0,
+                    "score": local,
+                },
+            }
+        )
+        ranked.append((index, megaloc, fused_row))
+
+    ranked.sort(key=lambda item: (-item[2]["score"], -item[1], item[0]))
+    return [row for _, _, row in ranked]
 
 
 def aggregate_by_parent(
@@ -212,6 +319,7 @@ def aggregate_by_parent(
     *,
     parent_field: str,
     alpha: float = VIEW_COUNT_ALPHA,
+    include_images: bool = False,
 ) -> list[dict[str, Any]]:
     """Group already-selected view hits by parent; rank by peak + multi-hit.
 
@@ -246,12 +354,17 @@ def aggregate_by_parent(
         if score > g["peak"]:
             g["peak"] = score
         view_id = row.get("id")
-        g["views"].append(
-            {
-                "id": _as_id_str(view_id) if view_id is not None else None,
-                "score": score,
-            }
-        )
+        view: dict[str, Any] = {
+            "id": _as_id_str(view_id) if view_id is not None else None,
+            "score": score,
+        }
+        # Rerank diagnostics are additive; legacy views remain exactly id/score.
+        for key in ("megaloc_score", "xfeat"):
+            if key in row:
+                view[key] = row[key]
+        if include_images and "image_url" in row:
+            view["image_url"] = _as_image_url(row["image_url"])
+        g["views"].append(view)
 
     # Best view first within each parent; finalize peak+boost score.
     for g in groups.values():
@@ -314,7 +427,9 @@ def bind_filters(
             try:
                 params[param] = _parse_filter_record_id(value)
             except (InvalidRecordIdError, ValueError, TypeError) as e:
-                raise ValueError(f"invalid record id for filter {key!r}: {value}") from e
+                raise ValueError(
+                    f"invalid record id for filter {key!r}: {value}"
+                ) from e
         else:
             params[param] = value
         clauses.append(f"{fdef.expr} = ${param}")
@@ -327,6 +442,7 @@ def build_candidate_query(
     filter_clauses: list[str],
     limit: int,
     min_score: float | None = None,
+    include_image: bool = False,
 ) -> str:
     """SurrealQL that scores source rows by cosine similarity to ``$query``.
 
@@ -334,7 +450,8 @@ def build_candidate_query(
     against ``$min_score`` so LIMIT counts only qualifying views.
 
     ``min_score`` is soft-deprecated (optional noise floor). Omit / pass
-    ``None`` when the client thresholds scores itself.
+    None when the client thresholds scores itself. ``include_image`` opts into
+    the target's native image reference for reranking or response previews.
     """
     score_expr = f"vector::similarity::cosine({target.embedding_field}, $query)"
     where = [f"{target.embedding_field} IS NOT NONE", *filter_clauses]
@@ -349,8 +466,13 @@ def build_candidate_query(
             parent_sel = f", {target.parent_field}"
         else:
             parent_sel = f", {p_expr} AS {target.parent_field}"
+    image_sel = ""
+    if include_image:
+        if not target.image_expr:
+            raise ValueError(f"target {target.name!r} has no image projection")
+        image_sel = f", {target.image_expr} AS image_url"
     return (
-        f"SELECT {id_sel}{parent_sel}, "
+        f"SELECT {id_sel}{parent_sel}{image_sel}, "
         f"{score_expr} AS score "
         f"FROM {target.source_table} "
         f"WHERE {where_sql} "
@@ -401,8 +523,6 @@ async def hydrate_parents(
                 if col in parent:
                     val = parent[col]
                     # Record links stay as bare table:id strings.
-                    merged[col] = (
-                        _as_id_str(val) if col in ("level", "zone") else val
-                    )
+                    merged[col] = _as_id_str(val) if col in ("level", "zone") else val
         out.append(merged)
     return out

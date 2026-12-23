@@ -10,5 +10,9 @@ torchvision
 huggingface_hub
 safetensors
 numpy
+# XFeat image decoding, preprocessing, and geometric verification.
+opencv-python-headless
+# Imported unconditionally by the pinned XFeat sparse inference module.
+tqdm
 # SurrealDB v3 file pointers (CBOR tag 55 / File / db.files) need the 3.x SDK.
 surrealdb>=3.0.0b10

@@ -1,6 +1,7 @@
 import logging
 from functools import lru_cache
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -9,6 +10,7 @@ logger = logging.getLogger(__name__)
 def check_cuda():
     device = "cpu"
     import torch
+
     if torch.cuda.is_available():
         device = "cuda"
         logger.info(f"Found GPU: {torch.cuda.get_device_name(0)}. Using CUDA.")
@@ -33,6 +35,24 @@ class Settings(BaseSettings):
     # Seconds to wait for a query encode. 0 / negative = no timeout (debug).
     # Env: QUERY_TIMEOUT
     query_timeout: float = 0.0
+    # Maximum wait for synchronous DB-backed image reads.
+    db_ready_timeout: float = 10.0
+    # Optional second-stage local-feature reranker. XFeat is imported/loaded
+    # only after MegaLoc is ready and only when explicitly enabled.
+    xfeat_enabled: bool = False
+    xfeat_repo: str = "verlab/accelerated_features"
+    # Required when enabled: a reviewed full 40-hex commit, never a branch/tag.
+    xfeat_ref: str | None = None
+    xfeat_candidate_k: int = Field(default=40, ge=1, le=100)
+    xfeat_max_keypoints: int = 4096
+    xfeat_max_image_side: int = 1024
+    xfeat_min_inliers: int = 8
+    xfeat_inlier_scale: int = 32
+    xfeat_fusion_weight: float = 0.25
+    xfeat_ransac_threshold: float = 3.0
+    xfeat_timeout: float = 20.0
+    # Grace before stop() reports that the native worker thread is still alive.
+    worker_shutdown_timeout: float = 30.0
     # Maximum records waiting in the dispatch queue (0 = unbounded).
     queue_capacity: int = 0
     # How often to pull embedding_queue status=pending rows (seconds).
@@ -56,6 +76,18 @@ class Settings(BaseSettings):
         env_file=".env",
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def validate_xfeat_ref(self) -> "Settings":
+        if self.xfeat_enabled:
+            ref = (self.xfeat_ref or "").strip()
+            if len(ref) != 40 or any(
+                char not in "0123456789abcdefABCDEF" for char in ref
+            ):
+                raise ValueError(
+                    "xfeat_ref must be a 40-hex immutable commit ID when XFeat is enabled"
+                )
+        return self
 
     def signin_vars(self) -> dict:
         """Build ``db.signin(...)`` payload for the configured auth level.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import unittest
 
-from surrealdb import RecordID
+from surrealdb import File, RecordID
 
 from src.search import (
     VIEW_COUNT_ALPHA,
@@ -19,8 +19,11 @@ from src.search import (
     filter_top_views,
     get_target,
     parent_score,
+    rank_fused_views,
     unwrap_query_result,
+    xfeat_local_score,
 )
+from src.xfeat import XFeatCandidateResult
 
 
 class FilterTopViewsTests(unittest.TestCase):
@@ -61,6 +64,26 @@ class AggregateTests(unittest.TestCase):
         self.assertAlmostEqual(hits[1]["peak"], 0.9)
         self.assertEqual(len(hits[1]["views"]), 2)
         self.assertEqual(hits[1]["views"][0]["id"], "marker_views:1")
+
+    def test_image_references_are_opt_in_and_native_files_keep_exact_keys(self) -> None:
+        rows = [
+            {
+                "id": "marker_views:1",
+                "marker": "markers:a",
+                "score": 0.9,
+                "image_url": File("marker_images", "//exact key.jpg"),
+            }
+        ]
+        legacy = aggregate_by_parent(rows, parent_field="marker")
+        self.assertNotIn("image_url", legacy[0]["views"][0])
+
+        with_images = aggregate_by_parent(
+            rows, parent_field="marker", include_images=True
+        )
+        self.assertEqual(
+            with_images[0]["views"][0]["image_url"],
+            "marker_images://exact key.jpg",
+        )
 
     def test_many_weak_views_do_not_outrank_one_strong(self) -> None:
         rows = [
@@ -181,9 +204,7 @@ class QueryBuildTests(unittest.TestCase):
 
     def test_vpr_alias_target_uses_same_field(self) -> None:
         target = get_target("markers_vpr")
-        sql = build_candidate_query(
-            target, filter_clauses=[], limit=5, min_score=None
-        )
+        sql = build_candidate_query(target, filter_clauses=[], limit=5, min_score=None)
         self.assertIn("embedding", sql)
         self.assertNotIn("embedding_megaloc", sql)
         self.assertIn("FROM embeddings", sql)
@@ -192,6 +213,139 @@ class QueryBuildTests(unittest.TestCase):
         target = get_target("markers")
         self.assertEqual(candidate_limit(target, 1), 1)
         self.assertEqual(candidate_limit(target, 10), 10)
+
+    def test_image_projection_is_opt_in(self) -> None:
+        target = get_target("markers")
+        default_sql = build_candidate_query(
+            target, filter_clauses=[], limit=10, min_score=0.0
+        )
+        rerank_sql = build_candidate_query(
+            target,
+            filter_clauses=[],
+            limit=40,
+            min_score=0.0,
+            include_image=True,
+        )
+        self.assertEqual(
+            default_sql,
+            "SELECT data AS id, data.marker AS marker, "
+            "vector::similarity::cosine(embedding, $query) AS score "
+            "FROM embeddings WHERE embedding IS NOT NONE AND "
+            "vector::similarity::cosine(embedding, $query) >= $min_score "
+            "ORDER BY score DESC LIMIT 10",
+        )
+        self.assertEqual(rerank_sql.count("data.image_url AS image_url"), 1)
+        self.assertIn("LIMIT 40", rerank_sql)
+
+    def test_image_projection_requires_target_support(self) -> None:
+        target = SearchTarget(name="plain", source_table="embeddings")
+        with self.assertRaisesRegex(ValueError, "no image projection"):
+            build_candidate_query(
+                target,
+                filter_clauses=[],
+                limit=10,
+                include_image=True,
+            )
+
+
+class XFeatRankingTests(unittest.TestCase):
+    def test_local_formula_and_minimum_inlier_gate(self) -> None:
+        self.assertAlmostEqual(
+            xfeat_local_score("verified", 48, 30, min_inliers=8, inlier_scale=32),
+            0.5859375,
+        )
+        self.assertEqual(
+            xfeat_local_score("verified", 48, 7, min_inliers=8, inlier_scale=32),
+            0.0,
+        )
+        self.assertEqual(
+            xfeat_local_score("verified", 0, 0, min_inliers=8, inlier_scale=32),
+            0.0,
+        )
+
+    def test_invalid_counts_and_nonverified_statuses_have_no_evidence(self) -> None:
+        cases = [
+            ("verified", -1, 10),
+            ("verified", 10, -1),
+            ("verified", 10, 11),
+            ("verified", "bad", 10),
+            ("verified", 0, 10),
+            ("not_verified", 48, 30),
+            ("too_few_matches", 3, 3),
+            ("no_image", 48, 30),
+            ("decode_error", 48, 30),
+            ("error", 48, 30),
+        ]
+        for status, matches, inliers in cases:
+            with self.subTest(status=status, matches=matches, inliers=inliers):
+                self.assertEqual(
+                    xfeat_local_score(
+                        status, matches, inliers, min_inliers=8, inlier_scale=32
+                    ),
+                    0.0,
+                )
+
+    def test_fused_ordering_and_deterministic_ties(self) -> None:
+        rows = [
+            {"id": "a", "score": 0.5},
+            {"id": "b", "score": 0.4},
+            {"id": "c", "score": 0.5},
+        ]
+        results = [
+            XFeatCandidateResult(id="a", status="not_verified", matches=20, inliers=8),
+            XFeatCandidateResult(id="b", status="verified", matches=20, inliers=8),
+            XFeatCandidateResult(id="c", status="no_image"),
+        ]
+        ranked = rank_fused_views(
+            rows,
+            results,
+            min_inliers=8,
+            inlier_scale=8,
+            fusion_weight=0.25,
+        )
+        # a/b both fuse to 0.5: MegaLoc breaks that tie; a/c then retain input order.
+        self.assertEqual([row["id"] for row in ranked], ["a", "c", "b"])
+        self.assertEqual(ranked[0]["megaloc_score"], 0.5)
+        self.assertEqual(ranked[-1]["xfeat"]["score"], 0.4)
+        self.assertAlmostEqual(ranked[-1]["score"], 0.5)
+
+    def test_local_bonus_can_reorder_and_failed_candidate_is_retained(self) -> None:
+        rows = [{"id": "global", "score": 0.7}, {"id": "local", "score": 0.6}]
+        results = [
+            XFeatCandidateResult(id="global", status="decode_error"),
+            XFeatCandidateResult(id="local", status="verified", matches=20, inliers=20),
+        ]
+        ranked = rank_fused_views(
+            rows, results, min_inliers=8, inlier_scale=20, fusion_weight=0.25
+        )
+        self.assertEqual([row["id"] for row in ranked], ["local", "global"])
+        self.assertAlmostEqual(ranked[0]["score"], 0.85)
+        self.assertEqual(ranked[1]["score"], 0.7)
+        self.assertEqual(ranked[1]["megaloc_score"], 0.7)
+        self.assertEqual(ranked[1]["xfeat"]["status"], "decode_error")
+
+    def test_parent_aggregation_uses_fused_scores_and_diagnostics(self) -> None:
+        rows = [
+            {
+                "id": "marker_views:1",
+                "marker": "markers:a",
+                "score": 0.9,
+                "megaloc_score": 0.7,
+                "xfeat": {"status": "verified", "score": 0.8},
+            }
+        ]
+        hits = aggregate_by_parent(rows, parent_field="marker")
+        self.assertEqual(hits[0]["peak"], 0.9)
+        self.assertEqual(hits[0]["score"], parent_score(0.9, 1))
+        self.assertEqual(hits[0]["views"][0]["megaloc_score"], 0.7)
+        self.assertEqual(hits[0]["views"][0]["xfeat"]["status"], "verified")
+
+    def test_default_aggregation_view_shape_is_unchanged(self) -> None:
+        hits = aggregate_by_parent(
+            [{"id": "marker_views:1", "marker": "markers:a", "score": 0.7}],
+            parent_field="marker",
+        )
+        self.assertEqual(hits[0]["views"], [{"id": "marker_views:1", "score": 0.7}])
 
 
 class RegistryTests(unittest.TestCase):
@@ -208,6 +362,11 @@ class RegistryTests(unittest.TestCase):
     def test_markers_vpr_alias(self) -> None:
         t = get_target("markers_vpr")
         self.assertEqual(t.embedding_field, "embedding")
+
+    def test_both_marker_targets_support_reranking(self) -> None:
+        for name in ("markers", "markers_vpr"):
+            with self.subTest(name=name):
+                self.assertEqual(get_target(name).image_expr, "data.image_url")
 
     def test_unknown_target(self) -> None:
         with self.assertRaises(KeyError):

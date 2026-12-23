@@ -23,9 +23,13 @@ import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
 
-import src.main as main_module
+from src.app import Runtime, create_app
 from src.config import get_settings
+from src.embedding_store import EmbeddingStore
+from src.events import EventBus
+from src.images import ImageLoader
 from src.state import ServiceState
+from src.vpr_service import VprService
 from src.worker import ModelWorker
 
 LOAD_TIMEOUT = 1200.0  # seconds; covers one-time hub download + load
@@ -97,14 +101,37 @@ class RealModelIntegrationTest(unittest.TestCase):
             "ascii"
         )
 
-        with mock.patch.object(main_module, "worker", self.worker), mock.patch.object(
-            main_module,
-            "_load_vpr_image",
-            new=mock.AsyncMock(return_value=buf.getvalue()),
-        ):
-            main_module.app.state.conn = mock.Mock()
-            client = TestClient(main_module.app)
+        settings = get_settings()
+        connection = mock.Mock()
+        image_loader = ImageLoader(connection)
+        event_bus = EventBus()
+        vpr = VprService(
+            settings,
+            self.worker.state,
+            self.worker,
+            connection,
+            image_loader,
+            EmbeddingStore(connection),
+            event_bus,
+        )
+        runtime = Runtime(
+            settings=settings,
+            state=self.worker.state,
+            worker=self.worker,
+            connection=connection,
+            image_loader=image_loader,
+            event_bus=event_bus,
+            store=vpr.store,
+            vpr=vpr,
+            search=mock.Mock(),
+        )
+        # The class owns the already-loaded real worker; do not run app lifespan.
+        client = TestClient(create_app(runtime))
+        try:
             resp = client.post("/encode", json={"image_url": data_url})
+        finally:
+            client.close()
+            event_bus.close()
 
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
